@@ -51,7 +51,7 @@ func FetchGeminiAs(ctx context.Context, base, key string, headers map[string]str
 	// the page size asked: Google's most, 1000, lowered for a relay that
 	// takes fewer (smallerPage), 0 for none asked
 	size := 1000
-	for range 20 {
+	for range modelPages {
 		var page []Model
 		var next string
 		var status int
@@ -89,10 +89,16 @@ func FetchGeminiAs(ctx context.Context, base, key string, headers map[string]str
 		if err != nil {
 			return nil, at, err
 		}
+		if next != "" && next == token {
+			return nil, at, fmt.Errorf("%s: repeated page token in the model list", at)
+		}
 		out = append(out, page...)
 		if token = next; token == "" {
 			break
 		}
+	}
+	if token != "" {
+		return nil, at, fmt.Errorf("%s: still paging after %d pages of the model list", at, modelPages)
 	}
 	if len(out) == 0 {
 		return nil, at, errors.New(at + ": no models listed")
