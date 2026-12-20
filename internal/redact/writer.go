@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Writer puts the values back in what a vendor answers, on its way to the
@@ -281,7 +282,7 @@ func (rw *Writer) event(ev []byte) error {
 		_, err := rw.w.Write([]byte(restore(string(ev), false, rw.count(), &rw.missed)))
 		return err
 	}
-	typ, ctx, ok := topFields(name, data)
+	typ, spans, ok := topSpans(name, data)
 	if !ok {
 		if p := rw.pending; p != nil {
 			if _, err := rw.w.Write(p.full); err != nil {
@@ -306,7 +307,7 @@ func (rw *Writer) event(ev []byte) error {
 	var carry map[int]string
 	if p := rw.pending; p != nil {
 		var used []bool
-		if p.ctx == ctx {
+		if p.ctx == topCtx(name, spans) {
 			texts = piecesOf(data, typ)
 			carry, used = texts.on(p.tails)
 		}
@@ -365,7 +366,7 @@ func (rw *Writer) event(ev []byte) error {
 	}
 	// pre, post and what was put back may be ev's own bytes, which are
 	// the buffer's until the next write
-	rw.pending = &held{ctx: ctx, tails: tails, full: full,
+	rw.pending = &held{ctx: topCtx(name, spans), tails: tails, full: full,
 		pre: bytes.Clone(pre), post: bytes.Clone(post), data: bytes.Clone(restored)}
 	return nil
 }
@@ -456,15 +457,6 @@ func splitEvent(ev []byte) (name string, data, pre, post []byte, ok bool) {
 	return name, d, ev[:off+start], ev[off+len(t):], true
 }
 
-// rawSlice borrows the raw JSON bytes of a top-level value during Unmarshal
-// without copying large nested payloads (such as a 2 MB partial_image_b64).
-type rawSlice []byte
-
-func (r *rawSlice) UnmarshalJSON(b []byte) error {
-	*r = b
-	return nil
-}
-
 // normNum puts a valid JSON number into a canonical decimal-exponent form
 // (e.g. 1, 1.0, 1e0, 0.00...01e65 -> "1"; -0.0, 0e99999999999999999999 -> "0")
 // in O(len(s)).
@@ -515,7 +507,7 @@ func normNum(s string) string {
 	return b.String()
 }
 
-func rawScalar(raw rawSlice) string {
+func rawScalar(raw []byte) string {
 	if len(raw) == 0 {
 		return ""
 	}
@@ -531,36 +523,101 @@ func rawScalar(raw rawSlice) string {
 	return ""
 }
 
-// topFields reads an event's effective type and top-level context (exact
-// case-sensitive depth-1 keys only, never nested choice or candidate indices).
-// Per SSE, an omitted event: line and "event: message" are the same default
-// event; all other explicit event names stay distinct. ok is false if data
-// isn't valid JSON.
-func topFields(name string, data []byte) (typ, ctx string, ok bool) {
-	var top map[string]rawSlice
-	if data[0] == '[' {
+// ctxKeys are the top-level keys an event's context is made of, in the
+// order they are written into it.
+var ctxKeys = [...]string{"type", "item_id", "index", "output_index", "content_index", "summary_index", "command_index"}
+
+// topSpans reads an event's effective type and where the raw values of
+// the context keys sit in its JSON: exact case-sensitive depth-1 keys
+// only, never nested choice or candidate indices, and the last of a
+// repeated key, as a map holds it. Per SSE, an omitted event: line and
+// "event: message" are the same default event; all other explicit event
+// names stay distinct. ok is false if data isn't valid JSON.
+//
+// It reads the top level itself instead of unmarshalling into a map:
+// every event of every stream while anything is masked went through
+// encoding/json, which allocated for the map and for each value in it.
+func topSpans(name string, data []byte) (typ string, spans [len(ctxKeys)][]byte, ok bool) {
+	if data[0] != '{' {
+		// an array: no top-level keys, only its being JSON to check
 		if !json.Valid(data) {
-			return "", "", false
+			return "", spans, false
 		}
-	} else if json.Unmarshal(data, &top) != nil {
-		return "", "", false
+		return sseType(name, ""), spans, true
+	}
+	sc := byteScanner{in: data}
+	i := sc.ws(1)
+	for i < len(data) && data[i] != '}' {
+		if data[i] != '"' {
+			return "", spans, false
+		}
+		k0 := i
+		k1, kEsc, good := scanStr(data, i)
+		if !good {
+			return "", spans, false
+		}
+		k, good := decodeTokenStr(data[k0:k1], kEsc)
+		if !good {
+			return "", spans, false
+		}
+		i = sc.ws(k1)
+		if i >= len(data) || data[i] != ':' {
+			return "", spans, false
+		}
+		v0 := sc.ws(i + 1)
+		v1, good := sc.skipValueFast(v0, 1)
+		if !good {
+			return "", spans, false
+		}
+		for n, want := range ctxKeys {
+			if k == want {
+				spans[n] = data[v0:v1]
+				break
+			}
+		}
+		i = sc.ws(v1)
+		if i >= len(data) {
+			return "", spans, false
+		}
+		if data[i] == ',' {
+			i = sc.ws(i + 1)
+		}
+	}
+	if i >= len(data) || data[i] != '}' || !json.Valid(data) {
+		return "", spans, false
 	}
 	var bodyType string
-	if raw := top["type"]; len(raw) > 0 && raw[0] == '"' {
-		_ = json.Unmarshal(raw, &bodyType)
+	if raw := spans[0]; len(raw) > 0 && raw[0] == '"' {
+		if inner := raw[1 : len(raw)-1]; bytes.IndexByte(inner, '\\') < 0 && utf8.Valid(inner) {
+			bodyType = string(inner)
+		} else {
+			_ = json.Unmarshal(raw, &bodyType)
+		}
 	}
-	typ = bodyType
-	if typ == "" && name != "message" {
-		typ = name
+	return sseType(name, bodyType), spans, true
+}
+
+// sseType is the type an event goes by: the one its body gives it, or
+// else its event name, which is no type at all for the default event.
+func sseType(name, bodyType string) string {
+	if bodyType == "" && name != "message" {
+		return name
 	}
+	return bodyType
+}
+
+// topCtx writes the context of an event whose spans topSpans read. It is
+// written only when an event is held, or one goes on with a held one:
+// written for every event, it allocated more than the stream itself.
+func topCtx(name string, spans [len(ctxKeys)][]byte) string {
 	sseName := name
 	if sseName == "message" {
 		sseName = ""
 	}
 	var b strings.Builder
 	b.WriteString(strconv.Quote(sseName))
-	for _, k := range []string{"type", "item_id", "index", "output_index", "content_index", "summary_index", "command_index"} {
-		s := rawScalar(top[k])
+	for n, k := range ctxKeys {
+		s := rawScalar(spans[n])
 		if s == "" || (k == "summary_index" || k == "command_index") && s == "n:0" {
 			continue
 		}
@@ -569,7 +626,7 @@ func topFields(name string, data []byte) (typ, ctx string, ok bool) {
 		b.WriteByte('=')
 		b.WriteString(strconv.Quote(s))
 	}
-	return typ, b.String(), true
+	return b.String()
 }
 
 var wholeResponsesEvents = map[string]bool{
